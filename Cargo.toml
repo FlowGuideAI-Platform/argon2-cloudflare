@@ -1,5 +1,8 @@
+# Cargo.toml — forgemcp-hasher
+# Vendored from glotlabs/argon2-cloudflare @ d38b9085375b49fb19ce3a22b716a3e93e761805
+# (see apps/hasher/README.md for full provenance).
 [package]
-name = "argon2-cloudflare"
+name = "forgemcp-hasher"
 version = "0.1.0"
 edition = "2021"
 

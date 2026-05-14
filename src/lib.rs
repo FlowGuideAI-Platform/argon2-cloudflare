@@ -1,12 +1,24 @@
+// File: apps/hasher/src/lib.rs
+// Status: NEW (vendored + hardened from glotlabs/argon2-cloudflare)
+// Provenance: glotlabs/argon2-cloudflare @ d38b9085375b49fb19ce3a22b716a3e93e761805
+// Purpose: Argon2id hashing service for the forgemcp-gateway Worker.
+//
+// ForgeMCP modifications:
+//   • Argon2id params are HARDCODED. Caller-supplied `options` are rejected
+//     via `#[serde(deny_unknown_fields)]` on HashRequest.
+//   • Verify reads params from the PHC string in the stored hash — callers
+//     never pass params on verify.
+
 use argon2::{
     password_hash::{rand_core::OsRng, PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
-    Argon2, Params, Version,
+    Algorithm, Argon2, Params, Version,
 };
-use worker::Context;
-use worker::Env;
-use worker::Method;
-use worker::Request;
-use worker::Response;
+use worker::{Context, Env, Method, Request, Response};
+
+// OWASP 2024 baseline for Argon2id. Do NOT weaken without security review.
+const MEMORY_COST: u32 = 19_456; // 19 MiB
+const TIME_COST: u32 = 2;
+const PARALLELISM: u32 = 1;
 
 #[worker::event(fetch)]
 async fn main(req: Request, _env: Env, _ctx: Context) -> worker::Result<Response> {
@@ -22,21 +34,12 @@ async fn main(req: Request, _env: Env, _ctx: Context) -> worker::Result<Response
     }
 }
 
-// HASH
+// ── HASH ────────────────────────────────────────────────────────────────────
 
 #[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct HashRequest {
     pub password: String,
-    pub options: Option<HashOptions>,
-}
-
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HashOptions {
-    pub time_cost: u32,
-    pub memory_cost: u32,
-    pub parallelism: u32,
 }
 
 #[derive(serde::Serialize)]
@@ -51,7 +54,7 @@ async fn hash_handler(mut req: Request) -> Result<String, Error> {
         .await
         .map_err(|err| Error::DecodeBody(err.to_string()))?;
 
-    let password_hash = hash(&hash_req.password, hash_req.options)?;
+    let password_hash = hash(&hash_req.password)?;
 
     let hash_response = HashResponse {
         hash: password_hash,
@@ -59,23 +62,12 @@ async fn hash_handler(mut req: Request) -> Result<String, Error> {
     serde_json::to_string(&hash_response).map_err(|err| Error::EncodeBody(err.to_string()))
 }
 
-fn hash(password: &str, options: Option<HashOptions>) -> Result<String, Error> {
+fn hash(password: &str) -> Result<String, Error> {
     let salt = SaltString::generate(&mut OsRng);
 
-    let argon2 = match options {
-        Some(opts) => {
-            let params = Params::new(opts.memory_cost, opts.time_cost, opts.parallelism, None)
-                .map_err(|err| Error::HashOptions(err.to_string()))?;
-
-            Ok(Argon2::new(
-                argon2::Algorithm::Argon2id,
-                Version::default(),
-                params,
-            ))
-        }
-
-        None => Ok(Argon2::default()),
-    }?;
+    let params = Params::new(MEMORY_COST, TIME_COST, PARALLELISM, None)
+        .map_err(|err| Error::HashOptions(err.to_string()))?;
+    let argon2 = Argon2::new(Algorithm::Argon2id, Version::default(), params);
 
     argon2
         .hash_password(password.as_bytes(), &salt)
@@ -83,10 +75,10 @@ fn hash(password: &str, options: Option<HashOptions>) -> Result<String, Error> {
         .map_err(|err| Error::Hash(err.to_string()))
 }
 
-// VERIFY
+// ── VERIFY ──────────────────────────────────────────────────────────────────
 
 #[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct VerifyRequest {
     pub password: String,
     pub hash: String,
@@ -113,11 +105,11 @@ fn verify(options: &VerifyRequest) -> Result<bool, Error> {
     let password_hash = PasswordHash::new(&options.hash)
         .map_err(|err| Error::InvalidPasswordHash(err.to_string()))?;
 
+    // Argon2::default() reads params from the PHC string during verify.
     let argon2 = Argon2::default();
 
     match argon2.verify_password(options.password.as_bytes(), &password_hash) {
         Ok(()) => Ok(true),
-
         Err(err) => match err {
             argon2::password_hash::Error::Password => Ok(false),
             _ => Err(Error::Verify(err.to_string())),
@@ -125,7 +117,7 @@ fn verify(options: &VerifyRequest) -> Result<bool, Error> {
     }
 }
 
-// ERROR
+// ── ERROR ───────────────────────────────────────────────────────────────────
 
 enum Error {
     InvalidRoute,
